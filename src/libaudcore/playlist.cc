@@ -424,6 +424,10 @@ static void scan_cancel(PlaylistEntry * entry)
     if (!item)
         return;
 
+    // scan_cancel() must not be called on a scan owned by playback.
+    // call scan_reset_playback() first to release ownership.
+    assert(!item->for_playback);
+
     scan_list.remove(item);
     delete (item);
 }
