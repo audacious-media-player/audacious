@@ -165,6 +165,10 @@ static void test_string_compare()
         {"Ä", "ä", -1},       // Non-ASCII case is still significant.
         {"\xff", "\xff ", 0}, // Invalid UTF-8 remains byte-comparable.
         {"\xe2\x80", "\xe2\x80 ", 0},
+        {"\xe2\xff", "\u200b", 1}, // Raw byte order across malformed UTF-8.
+        {"\U0001f3b5\u2003Track", "\U0001f3b5 track", 0},
+        {"00000000000012345678901234567890", "12345678901234567890", 0},
+        {"99999999999999999999", "100000000000000000000", -1},
         {"A\u200bB", "AB", 1} // Zero-width space is not whitespace.
     };
 
@@ -191,6 +195,12 @@ static void test_string_compare()
     assert(!str_compare_encoded("100%", "100%25"));
     assert(!str_compare_encoded("100%2", "100%252"));
 
+    // A character can span both literal bytes and percent escapes.
+    assert(!str_compare_encoded("Song%E2\x80%89Title", "song title"));
+    assert(!str_compare_encoded("\xf0%9F\x8e%B5", "\U0001f3b5"));
+    assert(!str_compare_encoded("%E2%80%00tail", "\xe2\x80"));
+    assert(!str_compare_encoded("%E2%80%20x", "\xe2\x80 x"));
+
     // Equal whitespace variants must order identically against every string.
     static const char * const ordered[][3] = {{nullptr, nullptr, nullptr},
                                               {"", " \t", "\u2003"},
@@ -205,8 +215,11 @@ static void test_string_compare()
                                               {"ab", " AB\n", "\u2003ab"}};
 
     for (int i = 0; i < aud::n_elems(ordered); i++)
+    {
         for (int j = 0; j < aud::n_elems(ordered); j++)
+        {
             for (const char * a : ordered[i])
+            {
                 for (const char * b : ordered[j])
                 {
                     int expected = (i > j) - (i < j);
@@ -217,6 +230,9 @@ static void test_string_compare()
                     result = str_compare_encoded(ae, be);
                     assert((result > 0) - (result < 0) == expected);
                 }
+            }
+        }
+    }
 }
 
 static void test_numeric_conversion()
