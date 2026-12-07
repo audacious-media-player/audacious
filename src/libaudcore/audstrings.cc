@@ -370,6 +370,11 @@ EXPORT void str_replace_char(char * string, char old_c, char new_c)
         *string++ = new_c;
 }
 
+static unsigned char decode_hex_byte(const char * digits)
+{
+    return (FROM_HEX(digits[0]) << 4) | FROM_HEX(digits[1]);
+}
+
 /* Percent-decodes <len> bytes of <str>.  If <len> is negative, decodes all of
  * <str>. */
 
@@ -397,7 +402,7 @@ EXPORT StringBuf str_decode_percent(const char * str, int len)
         if (len < 3)
             break;
 
-        *out++ = (FROM_HEX(str[1]) << 4) | FROM_HEX(str[2]);
+        *out++ = decode_hex_byte(str + 1);
 
         str += 3;
         len -= 3;
@@ -846,105 +851,150 @@ EXPORT StringBuf uri_deconstruct(const char * uri, const char * reference)
     return str_copy(uri);
 }
 
-/* Like strcasecmp, but orders numbers correctly (2 before 10). */
-/* Non-ASCII characters are treated exactly as is. */
-/* Handles nullptr gracefully. */
+// Read one byte of a plain string or percent-encoded URI.
+template<bool encoded>
+static unsigned char compare_byte(const char *& p)
+{
+    if (encoded && *p == '%' && p[1] && p[2])
+    {
+        unsigned char byte = decode_hex_byte(p + 1);
+        p += 3;
+        return byte;
+    }
 
-EXPORT int str_compare(const char * ap, const char * bp)
+    return *p ? (unsigned char)*p++ : 0;
+}
+
+template<bool encoded>
+class CompareString
+{
+public:
+    explicit CompareString(const char * p) : p(p) {}
+
+    unsigned char next(bool leading = false)
+    {
+        if (pos < len)
+            return bytes[pos++];
+
+        bool space = false;
+        while (read_character() == ' ')
+            space = true;
+
+        // Leave the following character buffered after an internal space.
+        pos = 0;
+        if (space && !leading && bytes[0])
+            return ' ';
+
+        return bytes[pos++];
+    }
+
+private:
+    // Buffer one UTF-8 character so non-whitespace text keeps its byte order.
+    unsigned char read_character()
+    {
+        unsigned char first = compare_byte<encoded>(p);
+        bytes[0] = first;
+        len = 1;
+
+        if (first < 0x80)
+            return g_ascii_isspace(first) ? ' ' : first;
+
+        if (first < 0xc2 || first > 0xf4)
+            return first;
+
+        int size = g_utf8_skip[first];
+        const char * end = p;
+        for (int i = 1; i < size; i++)
+        {
+            unsigned char byte = compare_byte<encoded>(end);
+            if ((byte & 0xc0) != 0x80)
+                break;
+            bytes[len++] = byte;
+        }
+
+        gunichar c = g_utf8_get_char_validated((const char *)bytes, len);
+        // GLib returns -1 for invalid UTF-8 and -2 for an incomplete character.
+        // Consume only the first byte in either case.
+        if (c == (gunichar)-1 || c == (gunichar)-2)
+        {
+            len = 1;
+            return first;
+        }
+
+        p = end;
+        return g_unichar_isspace(c) ? ' ' : first;
+    }
+
+    const char * p;
+    unsigned char bytes[4];
+    int pos = 0, len = 0;
+};
+
+/* Like strcasecmp, but orders numbers correctly (2 before 10).
+ * Ignores leading/trailing Unicode whitespace and collapses internal
+ * whitespace. Non-whitespace, non-ASCII characters are treated exactly as is.
+ * Handles nullptr gracefully. */
+
+template<bool encoded>
+static int compare_strings(const char * ap, const char * bp)
 {
     if (!ap)
         return bp ? -1 : 0;
     if (!bp)
         return 1;
 
-    unsigned char a = *ap++, b = *bp++;
-    for (; a || b; a = *ap++, b = *bp++)
+    CompareString<encoded> left(ap), right(bp);
+    unsigned char a = left.next(true), b = right.next(true);
+    while (a || b)
     {
-        if (a > '9' || b > '9' || a < '0' || b < '0')
+        if (g_ascii_isdigit(a) && g_ascii_isdigit(b))
         {
-            if (a <= 'Z' && a >= 'A')
-                a += 'a' - 'A';
-            if (b <= 'Z' && b >= 'A')
-                b += 'a' - 'A';
+            while (a == '0')
+                a = left.next();
+            while (b == '0')
+                b = right.next();
 
-            if (a > b)
+            // More significant digits win, then the first differing digit.
+            int diff = 0;
+            while (g_ascii_isdigit(a) && g_ascii_isdigit(b))
+            {
+                if (!diff)
+                    diff = a - b;
+                a = left.next();
+                b = right.next();
+            }
+            if (g_ascii_isdigit(a))
                 return 1;
-            if (a < b)
+            if (g_ascii_isdigit(b))
                 return -1;
+            if (diff)
+                return diff > 0 ? 1 : -1;
         }
         else
         {
-            int x = a - '0';
-            for (; (a = *ap) <= '9' && a >= '0'; ap++)
-                x = 10 * x + (a - '0');
-
-            int y = b - '0';
-            for (; (b = *bp) >= '0' && b <= '9'; bp++)
-                y = 10 * y + (b - '0');
-
-            if (x > y)
-                return 1;
-            if (x < y)
-                return -1;
+            if (a != b)
+            {
+                a = g_ascii_tolower(a);
+                b = g_ascii_tolower(b);
+                if (a != b)
+                    return a > b ? 1 : -1;
+            }
+            a = left.next();
+            b = right.next();
         }
     }
 
     return 0;
 }
 
-/* Decodes percent-encoded strings, then compares them with str_compare. */
+EXPORT int str_compare(const char * ap, const char * bp)
+{
+    return compare_strings<false>(ap, bp);
+}
 
 EXPORT int str_compare_encoded(const char * ap, const char * bp)
 {
-    if (!ap)
-        return bp ? -1 : 0;
-    if (!bp)
-        return 1;
-
-    unsigned char a = *ap++, b = *bp++;
-    for (; a || b; a = *ap++, b = *bp++)
-    {
-        if (a == '%' && ap[0] && ap[1])
-        {
-            a = (FROM_HEX(ap[0]) << 4) | FROM_HEX(ap[1]);
-            ap += 2;
-        }
-        if (b == '%' && bp[0] && bp[1])
-        {
-            b = (FROM_HEX(bp[0]) << 4) | FROM_HEX(bp[1]);
-            bp += 2;
-        }
-
-        if (a > '9' || b > '9' || a < '0' || b < '0')
-        {
-            if (a <= 'Z' && a >= 'A')
-                a += 'a' - 'A';
-            if (b <= 'Z' && b >= 'A')
-                b += 'a' - 'A';
-
-            if (a > b)
-                return 1;
-            if (a < b)
-                return -1;
-        }
-        else
-        {
-            int x = a - '0';
-            for (; (a = *ap) <= '9' && a >= '0'; ap++)
-                x = 10 * x + (a - '0');
-
-            int y = b - '0';
-            for (; (b = *bp) >= '0' && b <= '9'; bp++)
-                y = 10 * y + (b - '0');
-
-            if (x > y)
-                return 1;
-            if (x < y)
-                return -1;
-        }
-    }
-
-    return 0;
+    return compare_strings<true>(ap, bp);
 }
 
 EXPORT Index<String> str_list_to_index(const char * list, const char * delims)
